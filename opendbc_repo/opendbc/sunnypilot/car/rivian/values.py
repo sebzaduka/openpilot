@@ -14,3 +14,4 @@ class RivianFlagsSP(IntFlag):
 
 class RivianSafetyFlagsSP:
   ENHANCED_MADS = 1
+  LONGITUDINAL_HARNESS_UPGRADE = 2

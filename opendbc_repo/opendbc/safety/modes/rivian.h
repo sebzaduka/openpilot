@@ -3,6 +3,26 @@
 
 #include "opendbc/safety/declarations.h"
 
+#define RIVIAN_COMMON_RX_CHECKS \
+    {.msg = {{0x208, 0, 8, 50U, .max_counter = 14U}, { 0 }, { 0 }}},  /* ESP_Status (speed) */ \
+    {.msg = {{0x150, 0, 7, 50U, .max_counter = 14U}, { 0 }, { 0 }}},  /* VDM_PropStatus (gas pedal & 2nd speed) */ \
+    {.msg = {{0x38f, 0, 6, 50U, .max_counter = 14U}, { 0 }, { 0 }}},  /* iBESP2 (brakes) */ \
+    {.msg = {{0x380, 0, 5, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* EPAS_SystemStatus (driver torque) */ \
+    {.msg = {{0x390, 0, 7, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* EPAS_AdasStatus (measured angle) */ \
+    {.msg = {{0x100, 2, 8, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // ACM_Status (cruise state)
+
+#define RIVIAN_WHEEL_BUTTONS_ADDR_CHECK \
+  {.msg = {{0x131A, 1, 7, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* WheelButtons_Fwd */
+
+#define RIVIAN_TRAILER_STATUS_ADDR_CHECK \
+  {.msg = {{0x180, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* VDM_CGM_GW */
+
+#define RIVIAN_STALK_RX_CHECK \
+    {.msg = {{0x162, 0, 8, 50U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // VDM_AdasSts (stalk), enhanced MADS only
+
+#define RIVIAN_PARAM_SP_ENHANCED_MADS 1U
+#define RIVIAN_PARAM_SP_LONGITUDINAL_HARNESS_UPGRADE 2U
+
 static uint8_t rivian_get_counter(const CANPacket_t *msg) {
   // Signal: ESP_Status_Counter, VDM_PropStatus_Counter, VDM_AdasSts_Counter
   return msg->data[1] & 0xFU;
@@ -61,6 +81,7 @@ static bool rivian_get_quality_flag_valid(const CANPacket_t *msg) {
 }
 
 static void rivian_rx_hook(const CANPacket_t *msg) {
+  const uint32_t RIVIAN_RIGHT_SCROLL_LONG_PRESS_US = 1000000U;
   // Vehicle speed
   if (msg_matches(msg, 0x208U, 0U)) {
     float speed = (float)GET_BYTES_BE(msg, 6, 2) * 0.01f;
@@ -107,6 +128,60 @@ static void rivian_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, 0x100U, 2U)) {
     const uint8_t feature_status = msg->data[2] >> 5U;
     pcm_cruise_check(feature_status == 1U);
+  }
+
+  if (msg_matches(msg, 0x180U, 0U)) {
+    // CGM_TrailerPresent: 0=not present, 1=present, 3=invalid
+    const uint8_t trailer_status = (msg->data[1] >> 4) & 0x3U;
+    safety.rivian_trailer_status_seen = true;
+    safety.rivian_trailer_absent = trailer_status == 0U;
+    if (!safety.rivian_trailer_absent && safety.rivian_right_scroll_pressed_prev) {
+      safety.rivian_right_scroll_press_ts = 0U;
+      safety.rivian_right_scroll_timing_active = false;
+      safety.rivian_right_scroll_long_press_triggered = false;
+      safety.rivian_right_scroll_blocked_until_release = true;
+    }
+  }
+
+  if (msg_matches(msg, 0x131AU, 1U)) {
+    const bool right_scroll_pressed = ((msg->data[4] >> 2) & 0x3U) == 2U;
+
+    if (!right_scroll_pressed) {
+      safety.rivian_right_scroll_press_ts = 0U;
+      safety.rivian_right_scroll_timing_active = false;
+      safety.rivian_right_scroll_long_press_triggered = false;
+      safety.rivian_right_scroll_blocked_until_release = false;
+    } else if (safety.rivian_trailer_status_seen && !safety.rivian_trailer_absent) {
+      safety.rivian_right_scroll_press_ts = 0U;
+      safety.rivian_right_scroll_timing_active = false;
+      safety.rivian_right_scroll_long_press_triggered = false;
+      safety.rivian_right_scroll_blocked_until_release = true;
+    } else if (!safety.rivian_trailer_status_seen) {
+      safety.rivian_right_scroll_press_ts = 0U;
+      safety.rivian_right_scroll_timing_active = false;
+      safety.rivian_right_scroll_long_press_triggered = false;
+    } else if (!safety.rivian_right_scroll_blocked_until_release) {
+      if (!safety.rivian_right_scroll_timing_active) {
+        safety.rivian_right_scroll_press_ts = safety_ts;
+        safety.rivian_right_scroll_timing_active = true;
+      }
+
+      const bool long_press = safety_get_ts_elapsed(safety_ts, safety.rivian_right_scroll_press_ts) >= RIVIAN_RIGHT_SCROLL_LONG_PRESS_US;
+      if (long_press && !safety.rivian_right_scroll_long_press_triggered) {
+        safety.rivian_right_scroll_long_press_triggered = true;
+        if (safety.m_mads_state.system_enabled) {
+          if (safety.controls_allowed || safety.controls_allowed_lateral) {
+            safety.controls_allowed = false;
+            mads_exit_controls(MADS_DISENGAGE_REASON_BUTTON);
+          } else {
+            safety.m_mads_state.controls_requested_lateral = true;
+            safety.heartbeat_engaged_mads_mismatches = 0U;
+          }
+        }
+      }
+    }
+
+    safety.rivian_right_scroll_pressed_prev = right_scroll_pressed;
   }
 }
 
@@ -206,13 +281,15 @@ static safety_config rivian_init(uint16_t param) {
 #endif
 
   static const RxCheck rivian_rx_checks[] = {
-    {.msg = {{0x208, 0, 8, 50U, .max_counter = 14U}, { 0 }, { 0 }}},   // ESP_Status (speed)
-    {.msg = {{0x150, 0, 7, 50U, .max_counter = 14U}, { 0 }, { 0 }}},   // VDM_PropStatus (gas pedal & 2nd speed)
-    {.msg = {{0x38f, 0, 6, 50U, .max_counter = 14U}, { 0 }, { 0 }}},   // iBESP2 (brakes)
-    {.msg = {{0x380, 0, 5, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // EPAS_SystemStatus (driver torque)
-    {.msg = {{0x390, 0, 7, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // EPAS_AdasStatus (measured angle)
-    {.msg = {{0x100, 2, 8, 100U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // ACM_Status (cruise state)
-    {.msg = {{0x162, 0, 8, 50U, .max_counter = 14U, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // VDM_AdasSts (stalk), enhanced MADS only
+    RIVIAN_COMMON_RX_CHECKS
+    RIVIAN_STALK_RX_CHECK
+  };
+
+  static const RxCheck rivian_harness_rx_checks[] = {
+    RIVIAN_COMMON_RX_CHECKS
+    RIVIAN_WHEEL_BUTTONS_ADDR_CHECK
+    RIVIAN_TRAILER_STATUS_ADDR_CHECK
+    RIVIAN_STALK_RX_CHECK
   };
 
   safety_config ret = BUILD_SAFETY_CFG(rivian_rx_checks, RIVIAN_TX_MSGS);
@@ -225,7 +302,9 @@ static safety_config rivian_init(uint16_t param) {
     }
   #endif
 
-  const uint16_t RIVIAN_PARAM_SP_ENHANCED_MADS = 1U;
+  if (GET_FLAG(safety_setup.current_safety_param_sp, RIVIAN_PARAM_SP_LONGITUDINAL_HARNESS_UPGRADE)) {
+    SET_RX_CHECKS(rivian_harness_rx_checks, ret);
+  }
   if (!GET_FLAG(safety_setup.current_safety_param_sp, RIVIAN_PARAM_SP_ENHANCED_MADS)) {
     ret.rx_checks_len -= 1;  // no stalk check
   }

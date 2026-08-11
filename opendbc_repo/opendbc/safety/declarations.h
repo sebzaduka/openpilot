@@ -356,6 +356,15 @@ typedef struct {
   // sunnypilot
   int gas_interceptor_prev;
 
+  // Rivian right-scroll MADS gesture
+  bool rivian_right_scroll_pressed_prev;
+  bool rivian_right_scroll_long_press_triggered;
+  bool rivian_right_scroll_blocked_until_release;
+  bool rivian_right_scroll_timing_active;
+  bool rivian_trailer_status_seen;
+  bool rivian_trailer_absent;
+  uint32_t rivian_right_scroll_press_ts;
+
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
   MADSState m_mads_state;

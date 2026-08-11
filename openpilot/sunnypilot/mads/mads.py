@@ -101,6 +101,11 @@ class ModularAssistiveDrivingSystem:
     if self.state_machine.state != State.paused:
       self.events_sp.add(EventNameSP.silentLkasDisable)
 
+  def add_rivian_scroll_event(self, CS: structs.CarState) -> None:
+    if self.enabled_toggle and self.CP.brand == "rivian" and self.selfdrive.enabled and \
+       any(be.type == ButtonType.rivianRightScroll and be.pressed for be in CS.buttonEvents):
+      self.events.add(EventName.buttonCancel)
+
   def replace_event(self, old_event: int, new_event: int):
     self.events.remove(old_event)
     self.events_sp.add(new_event)
@@ -167,6 +172,10 @@ class ModularAssistiveDrivingSystem:
         if CS.cruiseState.available and not self.selfdrive.CS_prev.cruiseState.available:
           self.events_sp.add(EventNameSP.lkasEnable)
 
+    rivian_scroll = self.CP.brand == "rivian" and any(be.type == ButtonType.rivianRightScroll and be.pressed for be in CS.buttonEvents)
+    if rivian_scroll and not self.enabled and not self.selfdrive.enabled_prev:
+      self.events_sp.add(EventNameSP.lkasEnable)
+
     for be in CS.buttonEvents:
       if be.type == ButtonType.cancel:
         if not self.selfdrive.enabled and self.selfdrive.enabled_prev:
@@ -198,6 +207,10 @@ class ModularAssistiveDrivingSystem:
     if self.should_silent_lkas_enable(CS):
       if self.state_machine.state == State.paused:
         self.events_sp.add(EventNameSP.silentLkasEnable)
+
+    if rivian_scroll and self.enabled:
+      self.events_sp.remove(EventNameSP.silentLkasDisable)
+      self.events_sp.add(EventNameSP.lkasDisable)
 
     if self.lateral_mismatch_counter >= 200:
       self.events_sp.add(EventNameSP.controlsMismatchLateral)
